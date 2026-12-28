@@ -59,11 +59,14 @@
         </div>
 
         <div class="sidebar-actions">
+          <button class="btn btn-ghost btn-sm" id="supabaseAuthBtn" title="Tài khoản & Đồng bộ Supabase">
+            <span id="syncStatusDot">☁️</span> <span id="syncStatusLabel">Supabase</span>
+          </button>
           <button class="btn btn-ghost btn-sm" id="themeToggleBtn" title="Đổi giao diện Sáng/Tối">
-            <span id="themeIcon">🌙</span> <span id="themeLabel">Chế độ tối</span>
+            <span id="themeIcon">🌙</span> <span id="themeLabel">Tối</span>
           </button>
           <button class="btn btn-ghost btn-sm" id="dataMenuBtn" title="Sao lưu & Dữ liệu">
-            ⚙️ <span>Dữ liệu</span>
+            ⚙️
           </button>
         </div>
       </div>
@@ -77,6 +80,7 @@
           <p class="page-date" id="currentDateLabel"></p>
         </div>
         <div class="topbar-right">
+          <button class="btn btn-outline btn-sm" id="topbarSyncBtn" title="Đồng bộ Supabase">☁️ <span id="topbarSyncText">Đăng nhập đồng bộ</span></button>
           <button class="btn btn-outline btn-sm mobile-only" id="mobileThemeBtn" aria-label="Đổi giao diện">🌙</button>
           <button class="btn btn-outline btn-sm mobile-only" id="mobileDataBtn" aria-label="Dữ liệu">⚙️</button>
           <div class="quick-add-group">
@@ -341,6 +345,7 @@
   <!-- Toast Container -->
   <div class="toast-container" id="toastContainer"></div>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
