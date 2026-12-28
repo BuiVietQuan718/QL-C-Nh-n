@@ -1,9 +1,14 @@
 (() => {
   'use strict';
 
-  const STORAGE_KEY = 'qqn_personal_os_v1';
+  const STORAGE_KEY = 'qqn_personal_os_v2';
   const THEME_KEY = 'qqn_theme_v1';
   const GIST_SYNC_KEY = 'qqn_github_sync_v1';
+
+  const SUPABASE_URL = 'https://wgyeamsxnifubocgtqtf.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_hI5u0ansibIc9MFjSzgLsw_8TQY_587';
+  const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+  let currentUser = null;
 
   const EXPENSE_CATEGORIES = [
     'Ăn uống',
@@ -166,6 +171,20 @@
     };
   };
 
+  const createEmptyState = () => ({
+    locations: [],
+    workSessions: [],
+    tasks: [],
+    transactions: [],
+    workouts: [],
+    settings: {
+      monthlyBudget: 8000000,
+      weeklyWorkoutSessionsGoal: 4,
+      weeklyWorkoutMinsGoal: 180
+    },
+    activeTimer: null
+  });
+
   let state = loadState();
   let currentView = 'dashboard';
   let taskFilter = 'all';
@@ -176,9 +195,9 @@
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) {
-        const seed = createSeedState();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
-        return seed;
+        const empty = createEmptyState();
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(empty));
+        return empty;
       }
       const parsed = JSON.parse(raw);
       return {
@@ -196,13 +215,194 @@
         activeTimer: parsed.activeTimer || null
       };
     } catch {
-      return createSeedState();
+      return createEmptyState();
     }
   }
 
   function saveState() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     scheduleAutoSync();
+  }
+
+  // ==================== SUPABASE SYNC ====================
+  function updateSyncStatusUI() {
+    const dot = document.getElementById('syncStatusDot');
+    const label = document.getElementById('syncStatusLabel');
+    const topBtn = document.getElementById('topbarSyncText');
+    if (currentUser) {
+      if (dot) dot.textContent = '🟢';
+      if (label) label.textContent = 'Đã đồng bộ';
+      if (topBtn) topBtn.textContent = currentUser.email.split('@')[0];
+    } else {
+      if (dot) dot.textContent = '☁️';
+      if (label) label.textContent = 'Supabase';
+      if (topBtn) topBtn.textContent = 'Đăng nhập đồng bộ';
+    }
+  }
+
+  async function sbUpsert(table, row) {
+    if (!sb || !currentUser) return;
+    const { error } = await sb.from(table).upsert({ ...row, user_id: currentUser.id });
+    if (error) showToast(`Lỗi lưu Supabase: ${error.message}`);
+  }
+
+  async function sbUpdate(table, id, patch) {
+    if (!sb || !currentUser) return;
+    const { error } = await sb.from(table).update(patch).eq('id', id).eq('user_id', currentUser.id);
+    if (error) showToast(`Lỗi cập nhật Supabase: ${error.message}`);
+  }
+
+  async function sbDelete(table, id) {
+    if (!sb || !currentUser) return;
+    const { error } = await sb.from(table).delete().eq('id', id).eq('user_id', currentUser.id);
+    if (error) showToast(`Lỗi xóa trên Supabase: ${error.message}`);
+  }
+
+  async function sbUpsertSettings() {
+    if (!sb || !currentUser) return;
+    const { error } = await sb.from('qqn_settings').upsert({
+      user_id: currentUser.id,
+      monthly_budget: state.settings.monthlyBudget,
+      weekly_workout_sessions_goal: state.settings.weeklyWorkoutSessionsGoal,
+      weekly_workout_mins_goal: state.settings.weeklyWorkoutMinsGoal,
+      updated_at: new Date().toISOString()
+    });
+    if (error) showToast(`Lỗi lưu cài đặt Supabase: ${error.message}`);
+  }
+
+  async function syncFromSupabase(silent = false) {
+    if (!sb || !currentUser) return;
+    try {
+      const [locs, works, tasks, trans, wos, sets] = await Promise.all([
+        sb.from('qqn_locations').select('*').order('created_at', { ascending: true }),
+        sb.from('qqn_work_sessions').select('*').order('date', { ascending: false }),
+        sb.from('qqn_tasks').select('*').order('created_at', { ascending: false }),
+        sb.from('qqn_transactions').select('*').order('date', { ascending: false }),
+        sb.from('qqn_workouts').select('*').order('date', { ascending: false }),
+        sb.from('qqn_settings').select('*').maybeSingle()
+      ]);
+
+      if (locs.error) throw locs.error;
+
+      state.locations = (locs.data || []).map((r) => ({
+        id: r.id,
+        name: r.name,
+        type: r.type,
+        address: r.address,
+        commuteMins: r.commute_mins,
+        notes: r.notes || ''
+      }));
+
+      state.workSessions = (works.data || []).map((r) => ({
+        id: r.id,
+        date: r.date,
+        title: r.title,
+        locationId: r.location_id || '',
+        startTime: r.start_time || '',
+        endTime: r.end_time || '',
+        durationMins: r.duration_mins,
+        notes: r.notes || ''
+      }));
+
+      state.tasks = (tasks.data || []).map((r) => ({
+        id: r.id,
+        title: r.title,
+        priority: r.priority,
+        dueDate: r.due_date || '',
+        done: Boolean(r.done)
+      }));
+
+      state.transactions = (trans.data || []).map((r) => ({
+        id: r.id,
+        date: r.date,
+        type: r.type,
+        category: r.category,
+        amount: Number(r.amount) || 0,
+        locationId: r.location_id || '',
+        note: r.note || ''
+      }));
+
+      state.workouts = (wos.data || []).map((r) => ({
+        id: r.id,
+        date: r.date,
+        sport: r.sport,
+        durationMins: r.duration_mins,
+        detail: r.detail || '',
+        intensity: r.intensity,
+        locationId: r.location_id || '',
+        calories: r.calories || 0
+      }));
+
+      if (sets.data) {
+        state.settings = {
+          monthlyBudget: Number(sets.data.monthly_budget) || 8000000,
+          weeklyWorkoutSessionsGoal: sets.data.weekly_workout_sessions_goal || 4,
+          weeklyWorkoutMinsGoal: sets.data.weekly_workout_mins_goal || 180
+        };
+      }
+
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      renderCurrentView();
+      if (!silent) showToast('Đã đồng bộ dữ liệu từ Supabase!');
+    } catch (err) {
+      if (!silent) showToast(`Lỗi đồng bộ Supabase: ${err.message}`);
+    }
+  }
+
+  async function pushAllLocalToSupabase() {
+    if (!sb || !currentUser) return;
+    try {
+      if (state.locations.length) {
+        await sb.from('qqn_locations').upsert(
+          state.locations.map((l) => ({
+            id: l.id, user_id: currentUser.id, name: l.name, type: l.type, address: l.address, commute_mins: l.commuteMins || 0, notes: l.notes || ''
+          }))
+        );
+      }
+      if (state.workSessions.length) {
+        await sb.from('qqn_work_sessions').upsert(
+          state.workSessions.map((w) => ({
+            id: w.id, user_id: currentUser.id, date: w.date, title: w.title, location_id: w.locationId || '', start_time: w.startTime || '', end_time: w.endTime || '', duration_mins: w.durationMins || 0, notes: w.notes || ''
+          }))
+        );
+      }
+      if (state.tasks.length) {
+        await sb.from('qqn_tasks').upsert(
+          state.tasks.map((t) => ({
+            id: t.id, user_id: currentUser.id, title: t.title, priority: t.priority, due_date: t.dueDate || null, done: Boolean(t.done)
+          }))
+        );
+      }
+      if (state.transactions.length) {
+        await sb.from('qqn_transactions').upsert(
+          state.transactions.map((tr) => ({
+            id: tr.id, user_id: currentUser.id, date: tr.date, type: tr.type, category: tr.category, amount: tr.amount || 0, location_id: tr.locationId || '', note: tr.note || ''
+          }))
+        );
+      }
+      if (state.workouts.length) {
+        await sb.from('qqn_workouts').upsert(
+          state.workouts.map((wo) => ({
+            id: wo.id, user_id: currentUser.id, date: wo.date, sport: wo.sport, duration_mins: wo.durationMins || 0, detail: wo.detail || '', intensity: wo.intensity || 'Trung bình', location_id: wo.locationId || '', calories: wo.calories || 0
+          }))
+        );
+      }
+      await sbUpsertSettings();
+      showToast('Đã đẩy toàn bộ dữ liệu hiện tại lên Supabase!');
+    } catch (err) {
+      showToast(`Lỗi đẩy lên Supabase: ${err.message}`);
+    }
+  }
+
+  async function clearSupabaseData() {
+    if (!sb || !currentUser) return;
+    await Promise.all([
+      sb.from('qqn_locations').delete().eq('user_id', currentUser.id),
+      sb.from('qqn_work_sessions').delete().eq('user_id', currentUser.id),
+      sb.from('qqn_tasks').delete().eq('user_id', currentUser.id),
+      sb.from('qqn_transactions').delete().eq('user_id', currentUser.id),
+      sb.from('qqn_workouts').delete().eq('user_id', currentUser.id)
+    ]);
   }
 
   // ==================== GITHUB GIST SYNC ====================
@@ -345,7 +545,7 @@
     localStorage.setItem(THEME_KEY, theme);
     const isDark = theme === 'dark';
     const icon = isDark ? '☀️' : '🌙';
-    const label = isDark ? 'Chế độ sáng' : 'Chế độ tối';
+    const label = isDark ? 'Sáng' : 'Tối';
     document.getElementById('themeIcon').textContent = icon;
     document.getElementById('themeLabel').textContent = label;
     document.getElementById('mobileThemeBtn').textContent = icon;
@@ -411,7 +611,7 @@
     const endDate = new Date();
     const fmtTime = (d) => d.toTimeString().slice(0, 5);
 
-    state.workSessions.unshift({
+    const newSession = {
       id: uid(),
       date: todayISO(),
       title: state.activeTimer.title,
@@ -420,10 +620,21 @@
       endTime: fmtTime(endDate),
       durationMins,
       notes: 'Chấm công trực tiếp'
-    });
+    };
+    state.workSessions.unshift(newSession);
 
     state.activeTimer = null;
     saveState();
+    sbUpsert('qqn_work_sessions', {
+      id: newSession.id,
+      date: newSession.date,
+      title: newSession.title,
+      location_id: newSession.locationId || '',
+      start_time: newSession.startTime,
+      end_time: newSession.endTime,
+      duration_mins: newSession.durationMins,
+      notes: newSession.notes
+    });
     updateTimerUI();
     renderCurrentView();
     showToast(`Đã lưu ca làm (${formatHours(durationMins)})`);
@@ -1093,7 +1304,7 @@
       const [eh, em] = end.split(':').map(Number);
       let mins = eh * 60 + em - (sh * 60 + sm);
       if (mins <= 0) mins = 60;
-      state.workSessions.unshift({
+      const newSession = {
         id: uid(),
         date: fd.get('date'),
         title: fd.get('title').trim(),
@@ -1102,8 +1313,19 @@
         endTime: end,
         durationMins: mins,
         notes: fd.get('notes').trim()
-      });
+      };
+      state.workSessions.unshift(newSession);
       saveState();
+      sbUpsert('qqn_work_sessions', {
+        id: newSession.id,
+        date: newSession.date,
+        title: newSession.title,
+        location_id: newSession.locationId || '',
+        start_time: newSession.startTime,
+        end_time: newSession.endTime,
+        duration_mins: newSession.durationMins,
+        notes: newSession.notes
+      });
       closeModal();
       renderCurrentView();
       showToast('Đã lưu ca làm việc!');
@@ -1143,14 +1365,22 @@
     document.getElementById('taskForm').onsubmit = (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      state.tasks.unshift({
+      const newTask = {
         id: uid(),
         title: fd.get('title').trim(),
         dueDate: fd.get('dueDate'),
         priority: fd.get('priority'),
         done: false
-      });
+      };
+      state.tasks.unshift(newTask);
       saveState();
+      sbUpsert('qqn_tasks', {
+        id: newTask.id,
+        title: newTask.title,
+        due_date: newTask.dueDate || null,
+        priority: newTask.priority,
+        done: false
+      });
       closeModal();
       renderCurrentView();
       showToast('Đã thêm đầu việc!');
@@ -1215,6 +1445,14 @@
         state.locations.push(payload);
       }
       saveState();
+      sbUpsert('qqn_locations', {
+        id: payload.id,
+        name: payload.name,
+        type: payload.type,
+        address: payload.address,
+        commute_mins: payload.commuteMins,
+        notes: payload.notes
+      });
       closeModal();
       renderCurrentView();
       showToast(existing ? 'Đã cập nhật địa điểm!' : 'Đã thêm địa điểm mới!');
@@ -1269,7 +1507,7 @@
     document.getElementById('transactionForm').onsubmit = (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      state.transactions.unshift({
+      const newTr = {
         id: uid(),
         type: fd.get('type'),
         amount: Number(fd.get('amount')) || 0,
@@ -1277,8 +1515,18 @@
         date: fd.get('date'),
         locationId: fd.get('locationId'),
         note: fd.get('note').trim()
-      });
+      };
+      state.transactions.unshift(newTr);
       saveState();
+      sbUpsert('qqn_transactions', {
+        id: newTr.id,
+        type: newTr.type,
+        amount: newTr.amount,
+        category: newTr.category,
+        date: newTr.date,
+        location_id: newTr.locationId || '',
+        note: newTr.note
+      });
       closeModal();
       renderCurrentView();
       showToast('Đã lưu giao dịch!');
@@ -1339,7 +1587,7 @@
       const sportName = fd.get('sport');
       const mins = Number(fd.get('durationMins')) || 30;
       const sportMeta = SPORT_TYPES.find((s) => s.name === sportName) || { calPerMin: 7 };
-      state.workouts.unshift({
+      const newWo = {
         id: uid(),
         date: fd.get('date'),
         sport: sportName,
@@ -1348,8 +1596,19 @@
         detail: fd.get('detail').trim(),
         locationId: fd.get('locationId'),
         calories: Math.round(mins * sportMeta.calPerMin)
-      });
+      };
+      state.workouts.unshift(newWo);
       saveState();
+      sbUpsert('qqn_workouts', {
+        id: newWo.id,
+        date: newWo.date,
+        sport: newWo.sport,
+        duration_mins: newWo.durationMins,
+        intensity: newWo.intensity,
+        detail: newWo.detail,
+        location_id: newWo.locationId || '',
+        calories: newWo.calories
+      });
       closeModal();
       renderCurrentView();
       showToast('Đã ghi nhận buổi tập!');
@@ -1376,6 +1635,7 @@
       e.preventDefault();
       state.settings.monthlyBudget = Number(new FormData(e.target).get('monthlyBudget')) || 0;
       saveState();
+      sbUpsertSettings();
       closeModal();
       renderCurrentView();
       showToast('Đã cập nhật ngân sách tháng!');
@@ -1410,9 +1670,118 @@
       state.settings.weeklyWorkoutSessionsGoal = Number(fd.get('sessions')) || 3;
       state.settings.weeklyWorkoutMinsGoal = Number(fd.get('mins')) || 150;
       saveState();
+      sbUpsertSettings();
       closeModal();
       renderCurrentView();
       showToast('Đã cập nhật mục tiêu thể thao!');
+    };
+  }
+
+  function openSupabaseAuthModal() {
+    if (!sb) {
+      showToast('Chưa tải được thư viện Supabase!');
+      return;
+    }
+    if (currentUser) {
+      openModal(
+        '☁️ Đồng bộ đám mây (Supabase)',
+        `
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="list-item">
+            <div class="list-item-main">
+              <div class="list-item-title">🟢 Đang đăng nhập</div>
+              <div class="list-item-sub">${escapeHtml(currentUser.email)}</div>
+            </div>
+            <span class="badge badge-success">Đã kết nối</span>
+          </div>
+          <p style="font-size:0.84rem;color:var(--text-muted)">
+            Mọi thay đổi bạn thực hiện trên máy tính hoặc điện thoại sẽ được tự động lưu và đồng bộ qua tài khoản Supabase này.
+          </p>
+          <button class="btn btn-primary" id="sbPullNowBtn">🔄 Tải dữ liệu mới nhất từ Supabase</button>
+          <button class="btn btn-outline" id="sbPushAllBtn">⬆️ Đẩy toàn bộ dữ liệu trên máy lên Supabase</button>
+          <button class="btn btn-danger" id="sbLogoutBtn">🚪 Đăng xuất</button>
+        </div>
+        `
+      );
+      document.getElementById('sbPullNowBtn').onclick = async () => {
+        await syncFromSupabase(false);
+        closeModal();
+      };
+      document.getElementById('sbPushAllBtn').onclick = async () => {
+        await pushAllLocalToSupabase();
+        closeModal();
+      };
+      document.getElementById('sbLogoutBtn').onclick = async () => {
+        await sb.auth.signOut();
+        currentUser = null;
+        updateSyncStatusUI();
+        closeModal();
+        showToast('Đã đăng xuất Supabase');
+      };
+      return;
+    }
+
+    openModal(
+      '☁️ Đăng nhập / Đăng ký Supabase',
+      `
+      <form id="sbAuthForm">
+        <p style="font-size:0.84rem;color:var(--text-muted);margin-bottom:12px">
+          Đăng nhập cùng một tài khoản trên <strong>Máy tính</strong> và <strong>Điện thoại</strong> để lưu và đồng bộ toàn bộ dữ liệu trên Supabase.
+        </p>
+        <div class="form-group">
+          <label>Email</label>
+          <input type="email" name="email" required placeholder="ban@example.com" />
+        </div>
+        <div class="form-group">
+          <label>Mật khẩu (tối thiểu 6 ký tự)</label>
+          <input type="password" name="password" minlength="6" required placeholder="••••••" />
+        </div>
+        <div class="modal-footer" style="justify-content:space-between">
+          <button type="button" class="btn btn-outline" id="sbSignUpBtn">Đăng ký mới</button>
+          <button type="submit" class="btn btn-primary">Đăng nhập</button>
+        </div>
+      </form>
+      `
+    );
+
+    const form = document.getElementById('sbAuthForm');
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const email = fd.get('email').trim();
+      const password = fd.get('password');
+      const { data, error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) {
+        showToast(`Lỗi đăng nhập: ${error.message}`);
+        return;
+      }
+      currentUser = data.user;
+      updateSyncStatusUI();
+      closeModal();
+      await syncFromSupabase(false);
+    };
+
+    document.getElementById('sbSignUpBtn').onclick = async () => {
+      const fd = new FormData(form);
+      const email = fd.get('email').trim();
+      const password = fd.get('password');
+      if (!email || password.length < 6) {
+        showToast('Nhập email hợp lệ và mật khẩu từ 6 ký tự!');
+        return;
+      }
+      const { data, error } = await sb.auth.signUp({ email, password });
+      if (error) {
+        showToast(`Lỗi đăng ký: ${error.message}`);
+        return;
+      }
+      if (data.session) {
+        currentUser = data.user;
+        updateSyncStatusUI();
+        closeModal();
+        await pushAllLocalToSupabase();
+      } else {
+        showToast('Đã tạo tài khoản! Hãy kiểm tra email để xác nhận rồi đăng nhập.');
+      }
     };
   }
 
@@ -1515,20 +1884,15 @@
       showToast('Đã nạp lại dữ liệu mẫu!');
     };
 
-    document.getElementById('clearAllBtn').onclick = () => {
-      state = {
-        locations: [],
-        workSessions: [],
-        tasks: [],
-        transactions: [],
-        workouts: [],
-        settings: { monthlyBudget: 5000000, weeklyWorkoutSessionsGoal: 3, weeklyWorkoutMinsGoal: 150 },
-        activeTimer: null
-      };
+    document.getElementById('clearAllBtn').onclick = async () => {
+      state = createEmptyState();
       saveState();
+      if (currentUser) {
+        await clearSupabaseData();
+      }
       closeModal();
       renderCurrentView();
-      showToast('Đã xóa sạch dữ liệu!');
+      showToast('Đã làm sạch toàn bộ dữ liệu!');
     };
   }
 
@@ -1549,22 +1913,27 @@
         if (task) {
           task.done = toggleTask.checked;
           saveState();
+          sbUpdate('qqn_tasks', task.id, { done: task.done });
           renderWorkView();
         }
       }
 
       const delTask = e.target.closest('[data-del-task]');
       if (delTask) {
-        state.tasks = state.tasks.filter((t) => t.id !== delTask.dataset.delTask);
+        const id = delTask.dataset.delTask;
+        state.tasks = state.tasks.filter((t) => t.id !== id);
         saveState();
+        sbDelete('qqn_tasks', id);
         renderWorkView();
         showToast('Đã xóa đầu việc');
       }
 
       const delWork = e.target.closest('[data-del-work]');
       if (delWork) {
-        state.workSessions = state.workSessions.filter((w) => w.id !== delWork.dataset.delWork);
+        const id = delWork.dataset.delWork;
+        state.workSessions = state.workSessions.filter((w) => w.id !== id);
         saveState();
+        sbDelete('qqn_work_sessions', id);
         renderWorkView();
         showToast('Đã xóa ca làm việc');
       }
@@ -1577,24 +1946,30 @@
 
       const delLoc = e.target.closest('[data-del-loc]');
       if (delLoc) {
-        state.locations = state.locations.filter((l) => l.id !== delLoc.dataset.delLoc);
+        const id = delLoc.dataset.delLoc;
+        state.locations = state.locations.filter((l) => l.id !== id);
         saveState();
+        sbDelete('qqn_locations', id);
         renderLocationsView();
         showToast('Đã xóa địa điểm');
       }
 
       const delTrans = e.target.closest('[data-del-trans]');
       if (delTrans) {
-        state.transactions = state.transactions.filter((t) => t.id !== delTrans.dataset.delTrans);
+        const id = delTrans.dataset.delTrans;
+        state.transactions = state.transactions.filter((t) => t.id !== id);
         saveState();
+        sbDelete('qqn_transactions', id);
         renderExpensesView();
         showToast('Đã xóa giao dịch');
       }
 
       const delWorkout = e.target.closest('[data-del-workout]');
       if (delWorkout) {
-        state.workouts = state.workouts.filter((w) => w.id !== delWorkout.dataset.delWorkout);
+        const id = delWorkout.dataset.delWorkout;
+        state.workouts = state.workouts.filter((w) => w.id !== id);
         saveState();
+        sbDelete('qqn_workouts', id);
         renderSportsView();
         showToast('Đã xóa buổi tập');
       }
@@ -1610,7 +1985,9 @@
       renderWorkView();
     });
 
-    // Theme & Data
+    // Theme & Data & Supabase
+    document.getElementById('supabaseAuthBtn').onclick = openSupabaseAuthModal;
+    document.getElementById('topbarSyncBtn').onclick = openSupabaseAuthModal;
     document.getElementById('themeToggleBtn').onclick = toggleTheme;
     document.getElementById('mobileThemeBtn').onclick = toggleTheme;
     document.getElementById('dataMenuBtn').onclick = openDataModal;
@@ -1670,6 +2047,14 @@
 
     bindEvents();
     renderCurrentView();
+    updateSyncStatusUI();
+    if (sb) {
+      sb.auth.getSession().then(({ data }) => {
+        currentUser = data?.session?.user || null;
+        updateSyncStatusUI();
+        if (currentUser) syncFromSupabase(true);
+      });
+    }
     timerInterval = setInterval(updateTimerUI, 1000);
   }
 
